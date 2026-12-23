@@ -12,49 +12,108 @@
 <a href="https://arxiv.org/abs/2606.05328"><img src="https://img.shields.io/badge/arXiv-2606.05328-b31b1b" alt="arXiv"></a>
 </div>
 
-Official implementation for *The Invisible Hand of Physics*. The codebase provides the full pipelines and the tools required to probe video diffusion models along the latent trajectories to investigate their score on physical plausibility, and to regress physical parameters such as initial conditions and velocity. 
+## Start here
 
-The code inverts real videos through Wan 2.1, CogVideoX and LTX-Video to recover those trajectories, saves the DiT features along the way, and trains linear probes on these features for decodability.
+Imagine two short videos. In both, a ball rolls behind a screen. In video A, it comes out on the other side. In video B, the screen moves away and the ball has disappeared.
 
-A 90-second overview of the paper:
+**Can we tell which event is physically possible by looking inside a video model?**
 
+This repository contains the code for [The Invisible Hand of Physics](https://arxiv.org/abs/2606.05328). We give a pretrained model a video and record the numbers it computes inside each layer. We then train a small model called a **linear probe** to read those numbers. The original video model stays fixed.
+
+The toy examples below use made-up numbers to explain the code.
+
+[Follow one video](#follow-one-video) · [Choose an experiment](#choose-an-experiment) · [Run the code](#run-the-code) · [Read the results](#read-the-results) · [Find a script](#find-a-script)
+
+### Watch the 90-second overview
 
 https://github.com/user-attachments/assets/0b41cf71-b8c6-4012-af8e-675a375f580a
 
+## Follow one video
 
-Read below for detailed usage and the benchmarks provided in the paper:
+Let's follow video A through the Wan 2.1 experiment.
 
+### Where does the correct answer come from?
 
-## Usage
+The dataset gives the answer. For IntPhys, the script reads `is_possible` from `status.json`. It writes one row per video in a table called a CSV. Video A gets label `1` (plausible). Video B gets label `0` (impossible).
 
-There are four steps, all run from the repository root. The fourth is the block intervention, which uses the outputs of steps 2 and 3.
+We use many labeled videos to train the probe. We save some scenarios for later so we can test it on new examples.
 
-### 1. Build the dataset CSVs
+### What does Wan do with the video?
 
-> [!NOTE]
-> Download the benchmarks from their official sources first:
-> - **IntPhys** (dev set): [intphys.cognitive-ml.fr/download.html](https://intphys.cognitive-ml.fr/download.html)
-> - **InfLevel** (InfLevel-Lab): [github.com/allenai/inflevel](https://github.com/allenai/inflevel)
-> - **PhyWorld** (parabola evaluation set): [github.com/phyworld/phyworld](https://github.com/phyworld/phyworld)
+Wan first turns the video into a smaller set of numbers called a **latent**. It then moves this latent toward noise, one step at a time. This is **inversion**. The frames stay in their original time order.
 
-The inversion scripts need a table that lists every video with its plausibility label. The label is copied into each video's output folder during inversion, and that is what the probe is trained on. Run once per dataset:
+During inversion, Wan runs the video through a series of layers called **blocks**. Each block passes a set of numbers, called **features**, to the next part of the model. These numbers are its **hidden states**. A **forward hook** records them as the block finishes.
+
+| Term | What it means | Example |
+| --- | --- | --- |
+| Frame | One image in the video | Frame 12 shows the ball near the screen. |
+| Step | One update of the video latent | At step 50 we record features for the whole clip. |
+| Block | One layer inside the transformer | We can read block 12 at both step 10 and step 50. |
+| Token | One unit of input to a block | A token can represent a small patch of the compressed video. |
+
+### What do we save?
+
+Imagine one block produces four tokens. Each token has two features. To keep one vector for the video, the code takes the average of each column. This is **mean pooling**.
+
+| Token | Feature 1 | Feature 2 |
+| --- | ---: | ---: |
+| 1 | 1 | 3 |
+| 2 | 5 | 7 |
+| 3 | 9 | 11 |
+| 4 | 13 | 15 |
+| **Mean** | **7** | **9** |
+
+The probe gets `[7, 9]` for this block. The average loses the order of the tokens. It cannot tell us which token contained 13.
+
+For Wan 2.1 T2V 1.3B, saving all blocks gives a tensor of shape `[30, 1, 1536]` for one video at one step. That means 30 blocks, one pooled vector per block and 1,536 numbers per vector.
+
+| File inside a video's folder | What it contains |
+| --- | --- |
+| `meta.json` | The input path, prompt, label and run settings |
+| `step_0050/block_outputs.pt` | Features from step 50, if you chose that step |
+| `noise_latent.pt` | The noise recovered at the end of inversion, used to regenerate the video |
+
+### How does the probe learn?
+
+Choose one saved step, for example step 50. Each block gets its own linear classifier. The classifier for block 12 sees only block 12's vector from each video.
+
+For each label, the classifier multiplies the features by weights, adds them up and adds a constant called a bias. For the vector `[7, 9]`, weights `[1, −1]` and a bias of 3 give a score of `7 × 1 + 9 × (−1) + 3 = 1`. The other label has its own weights and bias. During training, the probe adjusts these values to give the correct label a higher score.
+
+We keep all versions of the same scenario together when splitting the data. That keeps video A and video B on the same side of the training and validation split.
+
+Suppose one classifier gives these scores on a pair in the validation set. The higher score decides the label.
+
+| Video | True label | Impossible score | Plausible score | Prediction | Plausible minus impossible |
+| --- | --- | ---: | ---: | --- | ---: |
+| A | Plausible | 2 | 1 | Impossible | −1 |
+| B | Impossible | 3 | 1 | Impossible | −2 |
+
+- **Per-video accuracy** asks whether each prediction is correct. Only B is correct, so the accuracy is 1/2 = **50%**.
+- **Pairwise accuracy** asks whether the plausible video ranks higher. A scores −1 and B scores −2. Since −1 is higher, the pair is correct, giving 1/1 = **100%**.
+
+The classifier got A's label wrong but still ranked the videos correctly. Training uses individual videos. Evaluation compares every plausible video with every impossible video in the same scenario. A tie earns half a point.
+
+## Choose an experiment
+
+| Your question | Data | What to run |
+| --- | --- | --- |
+| Can the probe tell possible and impossible events apart? | IntPhys or InfLevel | Extract features, then run [probe_pairwise.py](probe_pairwise.py). |
+| Can it estimate where the ball started and how fast it moved? | PhyWorld | Extract features, then run [probe_regress.py](probe_regress.py). |
+| Does a video encoder also contain useful information? | The same clips | Use [encode_video_encoder.py](encode_video_encoder.py) to extract features in one pass, then train the matching probe. |
+| What changes if we add noise inside one block? | Plausible clips from a text-to-video inversion run | Use the saved noise and trained classifier in [intervention.py](intervention.py). |
+
+**For a first run**, choose Wan 2.1 and IntPhys. Prepare the IntPhys CSV, run the first Wan command, then train the IntPhys probe. You can stop there. The other models and the intervention are separate experiments.
+
+## Run the code
+
+Run the commands from the repository root, the folder that contains this README. If you use Conda, [environment.yaml](environment.yaml) defines the project environment.
 
 ```bash
-python create_intphys_csv.py /path/to/datasets/intphys/dev      # the folder with O1/ O2/ O3/
-python create_inflevel_csv.py /path/to/datasets/inflevel_lab    # the folder with continuity/ gravity/ solidity/
+conda env create -f environment.yaml
+conda activate vdmphys
 ```
 
-This writes `intphys_dev.csv`, and for InfLevel one CSV per principle: `inflevel_gravity.csv`, `inflevel_solidity.csv` and `inflevel_continuity.csv`.
-
-PhyWorld needs no CSV. Its videos and initial conditions are read directly from `parabola_eval.hdf5`:
-
-```bash
-hf download magicr/phyworld --repo-type dataset --include "*parabola*eval*" --local-dir /path/to/datasets/phyworld
-```
-
-### 2. Invert the videos
-
-Each model has its own script. It runs every video backwards from the clean video to noise over the number of steps given by `--steps`, and saves the output of every transformer block at the steps listed in `--capture-steps`. Each run writes a new timestamped folder under `--output-dir`.
+Replace the example paths with your own. `CKPT` holds the pretrained models, `DATA` holds the datasets and `OUT` is where the scripts write results.
 
 ```bash
 CKPT=/path/to/checkpoints
@@ -62,14 +121,49 @@ DATA=/path/to/datasets
 OUT=/path/to/results
 ```
 
-> [!NOTE]
-> The model checkpoints are hosted on Hugging Face. Download each one into `$CKPT` by following the [Hugging Face download guide](https://huggingface.co/docs/huggingface_hub/guides/cli), for example:
->
-> `hf download Wan-AI/Wan2.1-T2V-1.3B-Diffusers --local-dir $CKPT/Wan2.1-T2V-1.3B-Diffusers`
+### Step 1. Prepare the data
+
+Download the dataset you want to use. The links below point to the dataset projects.
+
+- [IntPhys](https://intphys.cognitive-ml.fr/download.html) uses the dev set with folders `O1`, `O2` and `O3`.
+- [InfLevel](https://github.com/allenai/inflevel) uses InfLevel-Lab. The script reads event codes from file names to assign labels.
+- [PhyWorld](https://github.com/phyworld/phyworld) uses the parabola evaluation set. Its HDF5 file already contains the videos and their starting values.
+
+For IntPhys or InfLevel, run the line for your dataset.
+
+```bash
+python create_intphys_csv.py /path/to/datasets/intphys/dev      # the folder with O1/ O2/ O3/
+python create_inflevel_csv.py /path/to/datasets/inflevel_lab    # the folder with continuity/ gravity/ solidity/
+```
+
+IntPhys creates `intphys_dev.csv`. InfLevel creates `inflevel.csv` and a file for each principle found in the data, such as `inflevel_gravity.csv`, `inflevel_solidity.csv` and `inflevel_continuity.csv`.
+
+For PhyWorld, skip the CSV step. You can download the evaluation data with this command.
+
+```bash
+hf download magicr/phyworld --repo-type dataset --include "*parabola*eval*" --local-dir /path/to/datasets/phyworld
+```
+
+### Step 2. Extract features
+
+Download the checkpoint for the model you choose. The [Hugging Face guide](https://huggingface.co/docs/huggingface_hub/guides/cli) explains how to use the `hf` command. For Wan, use the following command.
+
+```bash
+hf download Wan-AI/Wan2.1-T2V-1.3B-Diffusers --local-dir $CKPT/Wan2.1-T2V-1.3B-Diffusers
+```
+
+The diffusion scripts create a folder with the date and time under `--output-dir`. Keep that folder path for step 3.
+
+| Flag | What it does |
+| --- | --- |
+| `--reverse_sample` | Starts inversion from an existing video. |
+| `--steps 100` | Runs 100 updates, numbered 0 through 99. |
+| `--capture-steps 0 10 50` | Saves features at these three steps. The model still runs all 100 updates. |
+| `--batch-size 16` | Loads up to 16 videos at a time. Try a smaller value if you run out of GPU memory. |
 
 #### Wan 2.1
 
-Checkpoint: [`Wan-AI/Wan2.1-T2V-1.3B-Diffusers`](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers). Example commands are as follows:
+Use [Wan 2.1 T2V 1.3B](https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers). Choose the part for your dataset. For IntPhys, stop before the InfLevel loop.
 
 ```bash
 # IntPhys
@@ -102,9 +196,10 @@ python inference.py \
   --height 256 --width 256 --num-frames 100 --batch-size 16 --num-workers 16
 ```
 
-#### CogVideoX-2b
+<details>
+<summary>CogVideoX-2b commands</summary>
 
-Checkpoint: [`zai-org/CogVideoX-2b`](https://huggingface.co/zai-org/CogVideoX-2b). Example commands are as follows:
+Use the [CogVideoX-2b checkpoint](https://huggingface.co/zai-org/CogVideoX-2b).
 
 ```bash
 # IntPhys
@@ -137,9 +232,12 @@ python cogvideox_inference.py \
   --height 256 --width 256 --num-frames 100 --batch-size 16 --num-workers 16
 ```
 
-#### LTX-Video
+</details>
 
-Checkpoint: [`Lightricks/LTX-Video`](https://huggingface.co/Lightricks/LTX-Video). Example commands are as follows:
+<details>
+<summary>LTX-Video commands</summary>
+
+Use the [LTX-Video checkpoint](https://huggingface.co/Lightricks/LTX-Video).
 
 ```bash
 # IntPhys
@@ -172,9 +270,14 @@ python ltx_inference.py \
   --height 256 --width 256 --num-frames 100 --batch-size 16 --num-workers 16
 ```
 
-#### Baseline encoders
+</details>
 
-V-JEPA 2 and VideoMAE-Large are run with `encode_video_encoder.py`. It takes the same dataset arguments and writes the same format, at step 0 and directly into `--output-dir`. An example command for V-JEPA 2 is as follows:
+<details>
+<summary>Compare with V-JEPA 2 or VideoMAE-Large</summary>
+
+[encode_video_encoder.py](encode_video_encoder.py) reads the pixels once. The prompt stays in the metadata. [block_capture.py](models/block_capture.py) records each block's output. The script also saves the encoder's final output as one extra row. For a 24-block encoder, that gives 25 rows.
+
+The script writes directly to `--output-dir`. It uses the folder name `step_0000` so the same probe can load the features. There is no inversion loop here.
 
 ```bash
 python encode_video_encoder.py --ckpt facebook/vjepa2-vitl-fpc64-256 \
@@ -183,11 +286,28 @@ python encode_video_encoder.py --ckpt facebook/vjepa2-vitl-fpc64-256 \
   --num-frames 64 --image-size 256 --input-layout BTCHW
 ```
 
-For VideoMAE-Large use `--ckpt MCG-NJU/videomae-large --num-frames 16 --image-size 224`.
+For VideoMAE-Large, use `--ckpt MCG-NJU/videomae-large --num-frames 16 --image-size 224`. Match `--input-layout` to your checkpoint. `BTCHW` puts time before color channels. `BCTHW` puts color channels before time.
 
-### 3. Train the probe
+</details>
 
-`probe_pairwise.py` fits one linear classifier per transformer block on the features of one inversion step, chosen with `--step`, and reports per-video and pair-wise accuracy on held-out videos. Example commands are as follows:
+### Step 3. Train the probe
+
+Set `RUN` to the folder created in step 2. Replace the example timestamps below. Choose a step you actually saved. For example, `--step 50` reads the files in `step_0050`. To compare steps 10 and 50, train a separate probe for each step.
+
+Match the probe size to the file. These examples assume you saved all blocks.
+
+| Model | `--num-blocks` | `--hidden-dim` |
+| --- | ---: | ---: |
+| Wan 2.1 T2V 1.3B | 30 | 1536 |
+| CogVideoX-2b | 30 | 1920 |
+| LTX-Video | 28 | 2048 |
+| V-JEPA 2, VideoMAE-Large | 25 | 1024 |
+
+For the video encoders, use `--step 0` and set `--run-dir` to the encoder's `--output-dir`. Both probe scripts log to Weights & Biases by default. Add `--no-wandb` to turn this off.
+
+#### IntPhys and InfLevel
+
+The IntPhys example trains separate probes for O1, O2 and O3. The InfLevel example uses the gravity folder. The five seeds repeat training with different starting weights and data splits.
 
 ```bash
 # IntPhys: --per-class trains a separate probe for O1, O2 and O3
@@ -203,7 +323,11 @@ python probe_pairwise.py --run-dir $RUN \
   --scenario-mode inflevel --step 50 --seeds 0,1,2,3,4
 ```
 
-For PhyWorld, `probe_regress.py` fits a linear regressor per block for the initial position `x0` and the initial velocity `v0`, and reports MSE, MAE and R². An example command is as follows:
+#### PhyWorld
+
+The regression probe predicts two numbers for each video. `x0` is the initial horizontal position in meters. `v0` is the initial speed in meters per second. Each block has a separate linear predictor for each number.
+
+> **Check the prompt before interpreting the result.** The [default PhyWorld prompt](data_pipeline/phyworld_dataset.py) includes both numbers. Wan reads the prompt during text-to-video inversion, even with `--guidance-scale 1`. A good prediction could come from the text, the video or both. To test the video alone, you would need a comparison run with those numbers removed from the prompt.
 
 ```bash
 RUN=$OUT/wan/phyworld/2026-04-27_19-45-49
@@ -211,24 +335,48 @@ python probe_regress.py --run-dir $RUN \
   --num-blocks 30 --hidden-dim 1536 --step 50
 ```
 
-For the other models, set the two sizes to match:
+### Read the results
 
-| Model | `--num-blocks` | `--hidden-dim` |
-|---|---|---|
-| Wan 2.1 | 30 | 1536 |
-| CogVideoX-2b | 30 | 1920 |
-| LTX-Video | 28 | 2048 |
-| V-JEPA 2, VideoMAE-Large | 25 | 1024 |
+Open the CSV for the step you trained on. Each row describes one block or, for a video encoder, the extra final output. With multiple seeds, look in `seed0/`, `seed1/` and the other seed folders under `RUN`.
 
-For the baseline encoders, also use `--step 0` and pass their `--output-dir` as `--run-dir`.
+| File | What to look for |
+| --- | --- |
+| `probe_pairwise_results_step0050*.csv` | Compare `per_video_acc` and `pair_acc` across blocks. Higher is better. |
+| `probe_pairwise_pervideo_step0050*.csv` | Check the prediction and score for a particular video. |
+| `probe_pairwise_perpair_step0050*.csv` | Find the pairs a block ranked correctly (1), tied (0.5) or reversed (0). |
+| `probe_regress_results_step0050.csv` | Compare position and speed errors separately. Lower MSE and MAE are better. Higher R² is better. |
 
-The results are written into the run folder as `probe_pairwise_results_step<NNNN>*.csv` (one `seed<N>/` sub-folder per seed) and `probe_regress_results_step<NNNN>.csv`, where `<NNNN>` is the step passed to `--step`. Logging to Weights & Biases is on by default; add `--no-wandb` to turn it off.
+For example, if the true starting speeds are 2 and 4 m/s and the probe predicts 2 and 3 m/s, the absolute errors are 0 and 1 m/s. The mean absolute error (MAE) is **0.5 m/s**. The mean squared error (MSE) is **0.5 (m/s)²**.
 
-### 4. Intervene on single blocks
+R² compares the predictions with always guessing the mean speed. Guessing 3 m/s twice gives a total squared error of 2. The probe gives a total of 1, so R² is **1 − 1/2 = 0.5**.
 
-`intervention.py` measures how much each transformer block contributes to the physical signal, for Wan 2.1, CogVideoX-2b and LTX-Video. All three are text-to-video, as in step 2. For every plausible scene of an inversion run, it regenerates the video from the scene's recovered noise (`noise_latent.pt`), with the same prompt and settings as the inversion. It then regenerates the video once per block, adding noise to that block's output at every denoising step: `h + alpha * std(h) * eps`, where `std(h)` is the per-token standard deviation over features. Every video is inverted again and scored with a probe from step 3. A video's probe surprise is logit(implausible) − logit(plausible), averaged over the probe's blocks. The result for each block is the shift from the baseline video.
+A strong probe tells us that a block's features contain information we can read. To ask what happens when we change those features, try the next experiment.
 
-Fig. 5 uses a probe trained on all of IntPhys at step 50. To get it, run step 3 on the run folder with `--step 50` and without `--per-class` or `--seeds`, which writes `probe_pairwise_step0050_last.ckpt` into the run folder. Example commands are as follows:
+### Step 4. Change one block at a time (optional)
+
+[intervention.py](intervention.py) uses a text-to-video inversion run and a trained classification probe. It starts with scenes labeled plausible.
+
+1. Generate a **baseline** video from the recovered noise and the original prompt.
+2. Start from the same recovered noise again. Add random noise to the output of one chosen block each time it runs. Repeat for each block you want to test.
+3. Invert each generated video again. At the probe's training step, read the features and score them with the trained classifiers.
+4. Compare each score with the baseline score for that scene.
+
+For one token, suppose its features are `[1, 3, 5]`. Their standard deviation is 2. With `--alpha 0.5`, the noise scale is 0.5 × 2 = 1. If the random values are `[1, −0.5, 0.25]`, the new features are `[2, 2.5, 5.25]`.
+
+**Surprise** is the impossible score minus the plausible score, averaged over the probe's blocks. Its sign is the reverse of the ranking score in the earlier example. If baseline surprise is −1.5 and the new surprise is 0.5, the change is **+2.0**. The probe now leans more toward “impossible.”
+
+> **What can change?** The noise hook stays active during both video generation and the second inversion. The score can change because the video changed, because the features used to score it changed, or both. The shift alone cannot tell these effects apart.
+
+#### Run the intervention
+
+For the Figure 5 setup, train one probe across the IntPhys groups at step 50. Use the run folder for your model and omit `--per-class` and `--seeds`. For Wan, after setting `RUN` to your IntPhys folder, use this command.
+
+```bash
+python probe_pairwise.py --run-dir "$RUN" \
+  --num-blocks 30 --hidden-dim 1536 --scenario-mode intphys --step 50
+```
+
+Use the checkpoint saved in that folder. A checkpoint is a file containing the trained weights. For another model, match its dimensions in the table above and train on that model's features. For a different probe checkpoint, set `--step` to the step used during training.
 
 ```bash
 # Wan 2.1
@@ -250,8 +398,25 @@ python intervention.py --model ltx \
   --probe-ckpt $RUN/probe_pairwise_step0050_last.ckpt --step 50 --alpha 0.5
 ```
 
-Any other probe written by `probe_pairwise.py` on the same run folder also works, with `--step` set to the step it was trained on.
+For a small first test, add `--blocks 0 1 --num-scenes 1 --output-dir "$RUN/intervention_test"`. Each scene needs one generation and one inversion for the baseline and another generation and inversion for every selected block. Add `--save-videos` to keep `baseline.mp4` and `block_<NN>.mp4`.
 
-The results are written into the run folder, next to the probe results, as `intervention_step<NNNN>/`: one sub-folder per scene with its `surprise.json`, then `surprise_per_scene.csv` with the shift of every block in every scene and `surprise_per_block.csv` with its average over scenes. A positive shift means that perturbing the block makes the video less plausible to the probe. Add `--save-videos` to also keep `baseline.mp4` and `block_<NN>.mp4` for each scene.
+By default, results go into `intervention_step0050/` for step 50.
 
-Every scene needs one generation and one inversion per block, so the full run is long. To split it over several jobs, give each job `--shard i --num-shards N`. Finished scenes are skipped, so an interrupted job can be restarted. Once all jobs are done, run the command once more to write the summary over all scenes.
+- Each scene's `surprise.json` holds its baseline score and one score per tested block.
+- `surprise_per_scene.csv` gives the change for each block in each scene.
+- `surprise_per_block.csv` gives the mean change, standard deviation and scene count for each block.
+
+To split a large run across N jobs, use `--shard i --num-shards N` with job numbers from 0 to N − 1. Finished scenes are skipped. Run the command again after all jobs finish to refresh the summary. Use a fresh output folder if you change the seed or block list.
+
+## Find a script
+
+| What you want to understand | Where to look |
+| --- | --- |
+| How labels are read | [create_intphys_csv.py](create_intphys_csv.py) and [create_inflevel_csv.py](create_inflevel_csv.py) |
+| How clips become batches | [data_modules.py](data_pipeline/data_modules.py), [inflevel_dataset.py](data_pipeline/inflevel_dataset.py) and [phyworld_dataset.py](data_pipeline/phyworld_dataset.py) |
+| How Wan runs and saves features | [inference.py](inference.py), [wan_pipeline.py](models/wan_pipeline.py) and [wan_inversion.py](models/wan_inversion.py) |
+| How Euler and Heun update a latent | [integrators.py](models/integrators.py) |
+| How the other diffusion models run | [cogvideox_inference.py](cogvideox_inference.py) and [ltx_inference.py](ltx_inference.py) |
+| How an encoder records hidden states | [encode_video_encoder.py](encode_video_encoder.py) and [block_capture.py](models/block_capture.py) |
+| How the probes read files and learn | [probe_dataset.py](data_pipeline/probe_dataset.py), [probe_pairwise.py](probe_pairwise.py) and [probe_regress.py](probe_regress.py) |
+| How noise changes a block's output | [intervention.py](intervention.py) |
