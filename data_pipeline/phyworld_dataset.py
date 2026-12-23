@@ -4,11 +4,11 @@ trajectories stored in one HDF5 file (``magicr/phyworld`` on Hugging Face),
 returned in the same sample format as ``IntPhysDataset``.
 """
 
-# راهنمای خواندن این فایل
-# ۱. هنگام ساخت دیتاست، __init__ اطلاعات عددی همهٔ نمونه‌های انتخابی را می‌خواند.
-# ۲. وقتی ds[i] را می‌نویسیم، __getitem__ ویدئوی شمارهٔ i را با همان اطلاعات جفت می‌کند.
-# ۳. در inference.py تابع collate_phyworld چند نمونه را برای پردازش هم‌زمان کنار هم می‌گذارد.
-# این فایل داده را آماده می‌کند. اجرای Wan و آموزش پروب در فایل‌های دیگری انجام می‌شوند.
+# How to follow one video through this file
+# 1. __init__ reads the starting values and paths of the balls in the selected splits.
+# 2. ds[i] calls __getitem__ to load video i and match it with its data.
+# 3. In inference.py, collate_phyworld groups several samples into a batch.
+# Other scripts run Wan and train the probe, a small model that predicts x0 and v0.
 from __future__ import annotations
 
 import argparse
@@ -47,8 +47,8 @@ except ImportError:
 
 def _decode_video(buf: bytes) -> Optional[np.ndarray]:
     """Decode MP4 bytes → ``(T, H, W, C) uint8``. None on failure."""
-    # ورودی buf بایت‌های فشردهٔ یک ویدئو است. بعد از باز کردن ویدئو، هر فریم یک آرایهٔ رنگی است.
-    # در شکل (T, H, W, C) به‌ترتیب تعداد فریم‌ها، ارتفاع، عرض و تعداد کانال‌های رنگ را داریم.
+    # buf holds one compressed MP4 video. Decoding turns it into a list of RGB frames.
+    # T counts frames, H and W give the image size, and C counts color channels.
     # 1) PyAV — purely in-memory, no temp file
     if av is not None:
         try:
@@ -59,7 +59,7 @@ def _decode_video(buf: bytes) -> Optional[np.ndarray]:
             ]
             container.close()
             if frames:
-                # با چیدن فریم‌ها روی محور جدید، محور اول آرایه همان زمان ویدئو می‌شود.
+                # Stack the frames in time order. frames[0] is the first frame.
                 return np.stack(frames)
         except Exception:
             pass
@@ -67,7 +67,7 @@ def _decode_video(buf: bytes) -> Optional[np.ndarray]:
     # 2) OpenCV via temp file
     if cv2 is not None:
         try:
-            # اگر روش اول فریمی نداد، بایت‌ها را در فایل موقت می‌نویسیم تا OpenCV مسیر فایل را بگیرد.
+            # If PyAV gives us no frames, save the bytes so OpenCV can open a file.
             with tempfile.NamedTemporaryFile(suffix=".mp4", delete=True) as tf:
                 tf.write(buf)
                 tf.flush()
@@ -77,7 +77,7 @@ def _decode_video(buf: bytes) -> Optional[np.ndarray]:
                     ok, frame = cap.read()
                     if not ok:
                         break
-                    # برش روی محور آخر، ترتیب سه کانال رنگ را برعکس می‌کند تا خروجی هر دو روش یکسان باشد.
+                    # Reverse the color channels to match the RGB order used by PyAV.
                     frames.append(frame[..., ::-1])     # BGR → RGB
                 cap.release()
             if frames:
@@ -110,8 +110,8 @@ class PhyWorldParabolaDataset(Dataset):
                          frames are resized to this size.
     """
 
-    # دو عدد واقعی توپ در متن پیش‌فرض هم ظاهر می‌شوند. x0 موقعیت افقی اولیه و v0 سرعت اولیه است.
-    # قالب .2f فقط نمایش عدد در متن را تا دو رقم اعشار گرد می‌کند. مقدار هدف از دادهٔ اصلی می‌آید.
+    # The prompt gives Wan the ball's starting horizontal position (x0) and speed (v0).
+    # The .2f format rounds the text to two decimal places. The stored values stay the same.
     DEFAULT_PROMPT = (
         "a small ball thrown into the air following a parabolic trajectory, "
         "initial horizontal position {x0:.2f} m, initial speed {v0:.2f} m/s"
@@ -128,7 +128,7 @@ class PhyWorldParabolaDataset(Dataset):
         super().__init__()
         self.h5_path = Path(h5_path)
         self.split = split
-        # در پایتون هم None و هم رشتهٔ خالی باعث انتخاب متن پیش‌فرضِ عدددار می‌شوند.
+        # Both None and an empty string ("") select the default prompt with the numbers.
         self.prompt_template = prompt_template or self.DEFAULT_PROMPT
         self.max_frames = max_frames
         self.image_size = image_size
@@ -136,8 +136,8 @@ class PhyWorldParabolaDataset(Dataset):
         # Read static metadata once at init time so workers don't need to
         # re-traverse the file. The video bytes are loaded lazily per-worker.
         with h5py.File(self.h5_path, "r") as f:
-            # هر بخش داده در سه گروه فایل HDF5 کلید یکسانی دارد. مثلاً کلید "00000" در هر سه گروه
-            # به همان مجموعه از ویدئوها اشاره می‌کند. ترتیب نمونه‌ها در این سه گروه باید یکسان باشد.
+            # A split is a group of videos. The same key, such as "00000", appears in all three streams.
+            # Within a split, row i must refer to the same video in each stream.
             available = sorted(f["init_streams"].keys())
             if split == "all":
                 self._splits = available
@@ -147,20 +147,20 @@ class PhyWorldParabolaDataset(Dataset):
                 raise KeyError(
                     f"split={split!r} not in {available}; pass 'all' for the union."
                 )
-            # برای هر بخش، inits جفت‌های اولیه، positions مسیرهای توپ و lens تعداد ویدئوها را نگه می‌دارد.
+            # For each split, save the starting values, ball paths, and video count in separate lists.
             inits, positions, lens = [], [], []
             for s in self._splits:
                 inits.append(f[f"init_streams/{s}"][:])
                 positions.append(f[f"position_streams/{s}"][:])
-                # اینجا فقط تعداد ویدئوها را می‌خوانیم. خود کلیپ‌ها هنگام درخواست هر نمونه باز می‌شوند.
+                # Read only the video count here. We load each video when we need it.
                 lens.append(f[f"video_streams/{s}"].shape[0])
-        # اتصال روی محور صفر، ردیف‌های بخش‌ها را پشت سر هم می‌گذارد. N تعداد کل نمونه‌های انتخابی است.
-        # ردیف i در هر دو آرایه متعلق به یک توپ است. دو ستونِ شرایط اولیه، موقعیت و سرعت‌اند.
-        # در آرایهٔ مسیر، برای هر یک از ۳۲ لحظه، مختصات افقی و عمودی را داریم.
+        # Join the rows from all selected splits. N is the total number of videos.
+        # For video i, init_conditions[i] holds two numbers, x0 and v0.
+        # positions[i] holds the ball's (x, y) coordinates at 32 points in time.
         self.init_conditions = np.concatenate(inits, axis=0)        # (N, 2)
         self.positions = np.concatenate(positions, axis=0)          # (N, 32, 2)
         self._split_lens = lens
-        # مثلاً اگر دو بخش به‌ترتیب ۳ و ۲ ویدئو داشته باشند، مرزهای تجمعی [0, 3, 5] می‌شوند.
+        # If two splits have 3 and 2 videos, their boundaries are [0, 3, 5].
         self._cumlens = np.cumsum([0] + lens)
         self.length = sum(lens)
 
@@ -171,15 +171,15 @@ class PhyWorldParabolaDataset(Dataset):
     # ── lazy file handle ────────────────────────────────────────────────────
 
     def _file(self) -> h5py.File:
-        # فایل را در اولین درخواست باز می‌کنیم و در درخواست‌های بعدی از همان دسترسی استفاده می‌کنیم.
+        # Open the file on the first request and reuse it for later requests.
         if self._h5 is None:
             self._h5 = h5py.File(self.h5_path, "r", swmr=True)
         return self._h5
 
     def _split_for(self, idx: int) -> tuple[str, int]:
         """Map a global idx to (split_name, in_split_idx)."""
-        # با مرزهای [0, 3, 5]، اندیس سراسری ۴ در بخش دوم است. اندیس محلی آن برابر ۴ منهای ۳ یعنی ۱ است.
-        # پس برای خواندن ویدئو از local_idx و برای آرایه‌های به‌هم‌پیوسته از idx استفاده می‌کنیم.
+        # With boundaries [0, 3, 5], video 4 is in the second split. Its local index is 4 - 3 = 1.
+        # Use local_idx within a split and idx in the arrays that combine all splits.
         for s, start, end in zip(self._splits, self._cumlens, self._cumlens[1:]):
             if start <= idx < end:
                 return s, idx - start
@@ -191,7 +191,7 @@ class PhyWorldParabolaDataset(Dataset):
         return self.length
 
     def __getitem__(self, idx: int) -> Dict:
-        # برای دنبال کردن یک نمونه از اینجا شروع کن. مثلاً ds[4] این تابع را با idx برابر ۴ صدا می‌زند.
+        # Start here to trace one example. Calling ds[4] runs this method with idx = 4.
         f = self._file()
         split, local_idx = self._split_for(idx)
 
@@ -206,8 +206,8 @@ class PhyWorldParabolaDataset(Dataset):
 
         # Subsample frames if requested
         if self.max_frames is not None and frames.shape[0] != self.max_frames:
-            # مثلاً برای انتخاب ۳ فریم از ۹ فریم، اندیس‌های [0, 4, 8] انتخاب می‌شوند.
-            # اگر تعداد درخواستی بیشتر از تعداد فریم‌ها باشد، بعضی اندیس‌ها تکرار می‌شوند.
+            # For example, picking 3 frames from 9 gives indices [0, 4, 8].
+            # Asking for more frames than the video has repeats some indices.
             t_idx = np.linspace(0, frames.shape[0] - 1, self.max_frames).astype(int)
             frames = frames[t_idx]
 
@@ -215,8 +215,8 @@ class PhyWorldParabolaDataset(Dataset):
         if self.image_size is not None and (
             frames.shape[1] != self.image_size or frames.shape[2] != self.image_size
         ):
-            # برای تغییر اندازه، هر فریم را یک تصویر مستقل در نظر می‌گیریم. محور رنگ به جایگاه دوم می‌رود
-            # تا interpolate فقط ارتفاع و عرض را تغییر دهد و ترتیب زمانی فریم‌ها حفظ شود.
+            # Treat each frame as a separate image. Move the color channels to the second axis
+            # so interpolate changes only the height and width and keeps the frames in order.
             t = torch.from_numpy(frames).permute(0, 3, 1, 2).float()      # (T, C, H, W)
             t = torch.nn.functional.interpolate(
                 t, size=(self.image_size, self.image_size),
@@ -224,18 +224,18 @@ class PhyWorldParabolaDataset(Dataset):
             )
             frames = t.permute(0, 2, 3, 1).round().clamp(0, 255).byte().numpy()
 
-        # در خروجی دیتاست، رنگ قبل از زمان می‌آید. مثلاً شکل (32, 256, 256, 3) به (3, 32, 256, 256) می‌رسد.
-        # تابع contiguous چیدمان حافظه را با ترتیب جدید محورها هماهنگ می‌کند.
+        # Move color channels to the front. For example, (32, 256, 256, 3) becomes (3, 32, 256, 256).
+        # contiguous() arranges the data in memory to match the new axis order.
         imgs = torch.from_numpy(frames).permute(3, 0, 1, 2).contiguous()  # (C, T, H, W) uint8
 
-        # این دو عدد از فایل خوانده می‌شوند. آن‌ها را از روی پیکسل‌های ویدئو محاسبه نمی‌کنیم.
+        # Read x0 and v0 directly from the file. We do not estimate them from the pixels.
         x0, v0 = float(self.init_conditions[idx, 0]), float(self.init_conditions[idx, 1])
         prompt = self.prompt_template.format(x0=x0, v0=v0)
 
-        # در مسیر وارون‌سازی Wan با مدل T2V، فریم‌ها و prompt ورودی مدل‌اند. جفت init_conditions جداگانه
-        # در meta.json ذخیره می‌شود تا پروب رگرسیون آن را به‌عنوان پاسخ درست بخواند.
-        # بنابراین با قالب پیش‌فرض، همین دو عدد هم در متن ورودی و هم در هدف آموزش حضور دارند.
-        # مقدار صفر در labels فقط برای سازگاری با دیتاست‌های دیگر است و به معنی ناممکن بودن حرکت نیست.
+        # During T2V inversion, Wan uses the video and the prompt.
+        # inference.py saves init_conditions in meta.json as the answers for the regression probe.
+        # With the default prompt, Wan also sees both answers in the text.
+        # The label 0 is a placeholder here. It says nothing about whether the motion is possible.
         return {
             "images": imgs,                                # (C, T, H, W) uint8
             "paths": f"phyworld_parabola/{split}/sample_{local_idx:05d}",
@@ -245,7 +245,7 @@ class PhyWorldParabolaDataset(Dataset):
             "trajectory": torch.from_numpy(self.positions[idx]).float(),  # (32, 2)
         }
 
-    # هنگام آزاد شدن شیء دیتاست، اگر فایل باز شده باشد تلاش می‌کنیم آن را ببندیم.
+    # Try to close the file when Python removes the dataset object.
     def __del__(self):
         if self._h5 is not None:
             try:
@@ -262,14 +262,14 @@ class PhyWorldParabolaDataset(Dataset):
 def collate_phyworld(samples, resolution_options, frame_count_options):
     """Same image / prompt / path / label collation as ``collate_intphys``,
     plus ``init_conditions`` (B, 2) and ``trajectory`` (B, 32, 2)."""
-    # اگر B تعداد نمونه‌های یک دسته باشد، collate_intphys تصاویر را هم‌اندازه و به بازهٔ صفر تا یک می‌برد.
-    # خروجی تصاویر شکل (B, C, T, H, W) دارد و متن‌های تک‌نمونه با کلید جمعِ prompts برمی‌گردند.
+    # collate_intphys gives all clips the same size and length and scales pixels to [0, 1].
+    # B is the number of clips in (B, C, T, H, W). Each prompt joins the list called "prompts".
     base = collate_intphys(samples, resolution_options, frame_count_options)
     if base is None:
         return None
-    # تابع stack محور جدید B را اضافه می‌کند. ردیف b از هر دو خروجی به ویدئوی ردیف b تعلق دارد.
-    # تعداد فریم‌های تصاویر ممکن است تغییر کند، اما مسیر مرجع همچنان ۳۲ نقطه دارد.
-    # برای مقایسهٔ فریم‌به‌فریم باید زمان تصاویر را با زمان نقاط مسیر تطبیق داد.
+    # stack adds the batch axis. Row b in both tensors belongs to video b in the batch.
+    # The video length can change, but the ball's path still has 32 points.
+    # Match each frame to the right time on the path before comparing their positions.
     base["init_conditions"] = torch.stack([s["init_conditions"] for s in samples])
     base["trajectory"]      = torch.stack([s["trajectory"]      for s in samples])
     return base
@@ -280,7 +280,7 @@ def collate_phyworld(samples, resolution_options, frame_count_options):
 # ============================================================================
 
 
-# این بخش فقط در اجرای مستقیم فایل فعال می‌شود. هدف آن بررسی خواندن داده بدون بارگذاری Wan است.
+# Run this file directly to test data loading without starting Wan.
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Smoke test for PhyWorldParabolaDataset")
     ap.add_argument("h5_path", type=Path)
@@ -317,7 +317,7 @@ if __name__ == "__main__":
     # 2. Single-sample fetch
     print("\n" + "=" * 70)
     print("Single-sample fetch (idx=0) …")
-    # با چاپ یک نمونه می‌توان متن واقعی را کنار شکل و نوع دادهٔ هر تنسور بررسی کرد.
+    # Check the actual prompt and the shape and data type of each tensor in one sample.
     s = ds[0]
     for k, v in s.items():
         if isinstance(v, torch.Tensor):
@@ -332,7 +332,7 @@ if __name__ == "__main__":
     try:
         if iio is None:
             raise ImportError("imageio is not installed")
-        # محور دوم زمان است. فریم اول و آخر را جدا می‌کنیم و برای ذخیرهٔ تصویر، محور رنگ را به انتها می‌بریم.
+        # The second axis is time. Pick the first and last frames and put colors last for PNG files.
         first = imgs[:, 0].permute(1, 2, 0).numpy()
         last  = imgs[:, -1].permute(1, 2, 0).numpy()
         iio.imwrite(args.out_dir / "sample_000_first.png", first)
@@ -345,8 +345,8 @@ if __name__ == "__main__":
     print("\n" + "=" * 70)
     print(f"DataLoader pass with {args.num_workers} workers, "
           f"batch={args.batch_size} …")
-    # این آزمون از روش پیش‌فرض PyTorch برای ساخت دسته استفاده می‌کند و collate_phyworld را صدا نمی‌زند.
-    # به همین دلیل در این حلقه کلید متن همان prompt است و فریم‌های هر دسته باید از قبل هم‌اندازه باشند.
+    # This test uses PyTorch's default batching, so it skips collate_phyworld.
+    # The key stays "prompt", and all clips in a batch must already have the same shape.
     loader = DataLoader(
         ds, batch_size=args.batch_size,
         num_workers=args.num_workers, shuffle=False,
