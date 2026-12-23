@@ -3,6 +3,20 @@ IntPhys dataset (one folder of PNG frames per scene), the collate function
 shared by all video datasets, and a LightningDataModule.
 """
 
+# What does this file do?
+# It prepares video clips for inference.py. A batch is a group of clips that Wan
+# can process together. To stack them in one tensor, we need the same number
+# of frames, height, and width for every clip in the group.
+#
+# This file has two main jobs.
+# - IntPhysDataset reads one IntPhys scene from a folder of PNG images.
+# - collate_intphys prepares a batch. IntPhys, InfLevel, and PhyWorld share this step.
+#
+# Where does the batch go?
+# In run_inversion(), inference.py sends the frames to the video encoder (VAE)
+# and the prompts to the text encoder. It keeps the paths and labels with the results.
+# Wan extracts features later, after this file has prepared the inputs.
+#
 # How to follow one video through this file
 # 1. IntPhysDataset reads a CSV. Each row describes one scene.
 # 2. dataset[i] calls __getitem__ to load that scene and its label.
@@ -40,6 +54,9 @@ def print0(*args, **kwargs):
     print(*args, **kwargs)
 
 
+# This helper works on one clip at a time. For example, two clips can both end up
+# with 5 frames even if the ball lands in frame 2 of one clip and frame 4 of the other.
+# Matching clip lengths does not line up the events inside the clips.
 def resize_and_time_align(
     images: torch.Tensor,
     t_target: int,
@@ -76,6 +93,11 @@ def resize_and_time_align(
     return images  # (C, T_target, H_out, W_out)
 
 
+# For the PhyWorld experiment, follow these calls.
+# 1. inference.py chooses the output size and frame count in build_dataloader().
+# 2. The loader passes a list of samples to collate_phyworld() in phyworld_dataset.py.
+# 3. collate_phyworld() calls the function below to prepare the common fields.
+# 4. It then adds init_conditions and trajectory to the returned dictionary.
 def collate_intphys(
     samples: List[Dict],
     resolution_options: List[tuple],
@@ -102,6 +124,8 @@ def collate_intphys(
     ])
 
     # images is None when load_images=False (e.g. T2V generation needs only prompts)
+    # The first sample decides which branch runs for the whole batch.
+    # All samples in a batch should have frames, or all should have images set to None.
     if samples[0]["images"] is not None:
         # stack adds a new first axis, B, for the number of videos.
         # Two RGB clips with 5 frames each give a batch of shape (2, 3, 5, H, W).
@@ -109,6 +133,7 @@ def collate_intphys(
             [resize_and_time_align(s["images"], t_target, transform) for s in samples],
             dim=0,
         )  # (B, C, T, H, W) uint8
+        # For example, a pixel value of 128 becomes 128 / 255, or about 0.502.
         images = images.float() / 255.0  # → float32 [0, 1], cast once per batch
     else:
         images = None
@@ -119,6 +144,10 @@ def collate_intphys(
     labels = torch.tensor([s["labels"] for s in samples], dtype=torch.long)
     prompts = [s["prompt"] for s in samples]
 
+    # Example with two RGB clips, 5 frames each, resized to 256 by 256 pixels.
+    # batch["images"] has shape (2, 3, 5, 256, 256).
+    # batch["images"][1, :, 0] gives the first RGB frame of the second clip.
+    # batch["prompts"][1], batch["paths"][1], and batch["labels"][1] belong to that clip.
     return {"images": images, "paths": paths, "labels": labels, "prompts": prompts}
 
 
@@ -147,6 +176,9 @@ def worker_init_fn(_) -> None:
 # ============================================================================
 
 
+# The CSV tells us which scene to load. The PNG files hold the actual pixels.
+# For example, a row with videoid O1/01/2 points to frames in O1/01/2/scene/.
+# In the PhyWorld experiment, PhyWorldParabolaDataset takes the place of this class.
 class IntPhysDataset(Dataset):
     """IntPhys scenes, each loaded from the PNG frames in ``<scene_dir>/scene/``.
 
@@ -322,6 +354,8 @@ class IntPhysDataset(Dataset):
                 imgs = torch.zeros(3, 1, height, width, dtype=torch.uint8)
 
         prompt = str(sample.get("prompt", "") or "")
+        # This is one sample. The DataLoader collects several of these dictionaries
+        # and passes them to collate_intphys as the list called samples.
         return {"images": imgs, "paths": scene_dir, "labels": label, "prompt": prompt}
 
 
@@ -407,6 +441,8 @@ class IntPhysDataModule(pl.LightningDataModule):
                 resolution_options=self.resolution_options,
             )
 
+    # A loader needs a function that accepts just one list of samples.
+    # Here we give it the same batch preparation function for training and validation.
     def _make_collate(self) -> callable:
         # partial remembers both sets of options. The DataLoader only needs to supply samples.
         return partial(
@@ -492,6 +528,9 @@ if __name__ == "__main__":
 
     # ── fetch one batch ───────────────────────────────────────────────────────
     # iter(loader) starts reading batches. next takes just the first one.
+    # To inspect the link between loading and batching, compare dataset[0]["images"].shape
+    # with batch["images"][0].shape below. The first shows the original clip size.
+    # The second shows the size and frame count requested on the command line.
     batch = next(iter(loader))
     images = batch["images"]   # (B, C, T, H, W)  float in [0, 1]
     labels = batch["labels"]   # (B,)
