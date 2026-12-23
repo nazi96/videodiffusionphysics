@@ -17,6 +17,24 @@ averaged over the probe's blocks, and the result for block ``b`` is its shift
 from the baseline: ``surprise(V_b) - surprise(V_base)``.
 """
 
+# What happens if we disturb the hidden states of one transformer block?
+# This script checks how much that changes a trained probe's score for a video.
+# A hidden state is the feature vector a block passes on for one video token.
+#
+# 1. Start with a scene labeled plausible. Use its saved noise and prompt to
+#    generate a reference video (the baseline). Score it with no extra noise.
+# 2. Start from the same saved noise again. This time, add random values to
+#    one block's output each time it runs. Test each chosen block separately.
+# 3. To score each video, run inversion again. This takes the generated frames
+#    back toward noise so we can read the features at the probe's training step.
+#    The intervention stays active during this second pass too.
+# 4. Compare each new score with the baseline. A positive change means the
+#    probe leans more toward "implausible" than before. The score alone cannot
+#    tell us which physical rule, if any, the video broke.
+#
+# For the noise calculation, see noise_intervention. For the experiment order,
+# see run_scene. For the score calculation, see probe_surprise.
+#
 from __future__ import annotations
 
 import argparse
@@ -60,12 +78,16 @@ MODELS = {
 
 def transformer_blocks(pipeline) -> torch.nn.ModuleList:
     """WAN keeps its blocks in ``.blocks``, CogVideoX and LTX in ``.transformer_blocks``."""
+    # The returned list holds the actual blocks used by the pipeline. This lets
+    # us attach a temporary function (a hook) to just one block by its index.
     transformer = pipeline.transformer
     return transformer.blocks if hasattr(transformer, "blocks") else transformer.transformer_blocks
 
 
 def encode_prompt(pipeline, model: str, prompt: str, negative_prompt: Optional[str]) -> dict:
     """Prompt embeddings, as keyword arguments of the model's inversion function."""
+    # For inversion, turn the text into vectors the transformer can read.
+    # With guidance, we also prepare vectors for the negative prompt.
     do_cfg = negative_prompt is not None
     out = pipeline.encode_prompt(
         prompt=prompt,
@@ -87,6 +109,9 @@ def encode_prompt(pipeline, model: str, prompt: str, negative_prompt: Optional[s
 def invert(pipeline, model: str, frames, meta: dict, prompt_kwargs: dict, step: int, step_callback) -> None:
     """Invert ``frames`` the way the run was inverted, handing the block outputs at ``step`` to
     ``step_callback``."""
+    # Here step selects when to READ features. For example, step 5 means the
+    # sixth inversion step (counting from 0). It does not switch the noise on
+    # or off. The hook runs whenever the selected block runs inside its context.
     h, w = meta["height"], meta["width"]
     kwargs = dict(
         pipeline=pipeline,
@@ -99,6 +124,8 @@ def invert(pipeline, model: str, frames, meta: dict, prompt_kwargs: dict, step: 
         integrator=meta.get("integrator", "euler"),
         **prompt_kwargs,
     )
+    # Each model first encodes the video frames into its own latent format.
+    # The callback gets the block outputs when inversion reaches the chosen step.
     if model == "wan":
         invert_t2v(video_latents=prepare_video_for_inversion(pipeline, frames, h, w), **kwargs)
     elif model == "cogvideox":
@@ -120,16 +147,45 @@ def invert(pipeline, model: str, frames, meta: dict, prompt_kwargs: dict, step: 
 def noise_intervention(block: torch.nn.Module, alpha: float):
     """Add ``alpha * std(h) * eps`` to the output ``h`` of ``block`` on every forward pass."""
 
+    # PyTorch calls this function after the selected block computes its output.
+    # Returning a new output changes what the rest of the model receives.
+    # The original weights of the block stay fixed.
+    # For example, if we change block 2, block 3 reads the modified values.
+    # This can change the final prediction and the next denoising step.
     def hook(module, inp, out):
+        # For a tensor shaped [batch, tokens, features], hs[0, 2, :] is the
+        # feature vector for the third token of the first video. If the block
+        # returns a tuple, take just the video tensor and keep the other outputs.
         hs = out[0] if isinstance(out, tuple) else out    # CogVideoX blocks also return the text states
+        # Measure the spread of the features inside EACH token. For one token
+        # with h = [1, 3, 5], the mean is 3. PyTorch divides by 3 - 1 here.
+        # Square the differences [-2, 0, 2]. Then std = sqrt((4 + 0 + 4) / 2) = 2.
+        # With keepdim=True, [1, 4, 3] becomes [1, 4, 1]. Each of the four
+        # tokens now has its own scale. A flat token like [3, 3, 3] gets the
+        # minimum scale 0.000001 instead of zero.
         std = hs.std(dim=-1, keepdim=True).clamp(min=1e-6)
+        # Draw fresh standard normal noise for every feature on every call.
+        # Suppose alpha = 0.5 and we draw eps = [1, -0.5, 0.25] for this token.
+        #   Noise scale = alpha * std = 0.5 * 2 = 1.
+        #   Added values = 1 * [1, -0.5, 0.25] = [1, -0.5, 0.25].
+        #   New h = [1, 3, 5] + [1, -0.5, 0.25] = [2, 2.5, 5.25].
+        # A token with std = 4 would have twice the noise scale at this alpha.
+        # The hook covers all tokens and keeps the original shape. With alpha = 0,
+        # the added values are all zero.
         hs = hs + alpha * std * torch.randn_like(hs)
+        # For CogVideoX, put the changed video states back next to the
+        # unchanged text states. Other blocks may return just the tensor.
         return (hs,) + tuple(out[1:]) if isinstance(out, tuple) else hs
 
+    # Register once. If Wan calls this block twice in one step for guidance,
+    # both calls get fresh noise. The hook stays active while yield lets the
+    # code inside "with noise_intervention(...)" run.
     handle = block.register_forward_hook(hook)
     try:
         yield
     finally:
+        # Remove the hook even if an error occurs. The next block test starts
+        # without the previous block's hook.
         handle.remove()
 
 
@@ -140,6 +196,8 @@ def noise_intervention(block: torch.nn.Module, alpha: float):
 
 def load_probe(ckpt_path: Path, device) -> PairwiseProbeModule:
     """Load a ``probe_pairwise.py`` checkpoint for inference."""
+    # Reuse the classifiers trained by probe_pairwise.py. Each reads the
+    # features of its own block. This experiment does no further training.
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     probe = PairwiseProbeModule(**ckpt["hyper_parameters"])
     probe.load_state_dict(ckpt["state_dict"])
@@ -155,8 +213,13 @@ def probe_surprise(pipeline, model: str, probe, frames, meta: dict, prompt_kwarg
     features = {}
 
     def on_step(_step_idx: int, step_data: dict) -> None:
+        # For block k, [0] selects the first video. Average over its tokens
+        # one feature at a time. Two tokens [1, 3] and [5, 7] give [3, 5].
+        # Sorting the keys keeps block k's vector lined up with classifier k.
         # Every block's output averaged over tokens: the (num_blocks, D) input the probe was trained on.
         features["x"] = torch.stack([step_data[k][0].mean(dim=0) for k in sorted(step_data)])
+        # We have all the features we need. The except below catches this
+        # signal so inversion can stop early and scoring can continue.
         raise _ProbeStepReached
 
     # The inversion loops print or draw a progress bar at every step.
@@ -166,7 +229,17 @@ def probe_surprise(pipeline, model: str, probe, frames, meta: dict, prompt_kwarg
         except _ProbeStepReached:
             pass
 
+    # Add a batch dimension for one video. For 30 blocks with 1536 features
+    # each, [30, 1536] becomes [1, 30, 1536]. After the probe, [0] selects
+    # that video's 30 pairs of raw scores, one pair per block.
     logits = probe(features["x"].unsqueeze(0).to(probe.device))[0]    # (num_blocks, 2); class 1 = plausible
+    # Each pair is [implausible, plausible]. Surprise uses class 0 minus
+    # class 1, the reverse of the margin in probe_pairwise.py.
+    # For example, suppose two classifiers score the baseline video.
+    #   Block 0 gives [1, 3], so its difference is 1 - 3 = -2.
+    #   Block 1 gives [2, 3], so its difference is 2 - 3 = -1.
+    #   Baseline surprise = (-2 + -1) / 2 = -1.5.
+    # Even when we add noise to just one block, we average over ALL classifiers.
     return float((logits[:, 0] - logits[:, 1]).mean())
 
 
@@ -180,6 +253,8 @@ def plausible_scenes(run_dir: Path) -> list[Path]:
     scenes = []
     for scene_dir in sorted(run_dir.iterdir()):
         meta_path = scene_dir / "meta.json"
+        # Label 1 describes the original scene. The probe will score new
+        # videos generated from that scene's saved starting noise.
         if (scene_dir / "noise_latent.pt").is_file() and meta_path.is_file():
             if int(json.loads(meta_path.read_text())["label"]) == 1:
                 scenes.append(scene_dir)
@@ -191,6 +266,9 @@ def run_scene(pipeline, probe, scene_dir: Path, out_dir: Path, blocks: list[int]
     """Score the baseline video and the video with each block intervened on."""
     meta = json.loads((scene_dir / "meta.json").read_text())
     device = pipeline._execution_device
+    # This is the starting latent recovered by the original inversion.
+    # The random values in noise_intervention are separate. They are added
+    # inside a transformer block while the model runs.
     noise = torch.load(scene_dir / "noise_latent.pt", map_location=device, weights_only=True)
     noise = noise.to(pipeline.transformer.dtype)
 
@@ -207,22 +285,42 @@ def run_scene(pipeline, probe, scene_dir: Path, out_dir: Path, blocks: list[int]
         gen_kwargs["frame_rate"] = meta["frame_rate"]
 
     def generate_and_score(name: str) -> float:
+        # Give every generation its own copy of the same starting latent.
+        # The baseline is a reconstruction and may differ from the original clip.
         frames = pipeline(latents=noise.clone(), **gen_kwargs).frames[0]
         if args.save_videos:
             export_to_video(frames, str(out_dir / f"{name}.mp4"), fps=MODELS[args.model]["fps"])
+        # Scoring runs the same transformer again during inversion. Saving
+        # an MP4 is optional because the probe path uses the frames in memory.
         return probe_surprise(pipeline, args.model, probe, frames, meta, prompt_kwargs, args.step)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Reset the seed once per scene. Successive calls draw new values from
+    # the same random sequence. The seed is not reset for each block.
     torch.manual_seed(args.seed)    # makes the intervention noise reproducible per scene
     baseline = generate_and_score("baseline")
     logger.info(f"    baseline  surprise={baseline:+.4f}")
 
     block_surprise = {}
+    # With blocks [2, 5], generate three videos in total for this scene.
+    # First comes the baseline above, then block 2 alone, then block 5 alone.
     for b in blocks:
+        # The hook covers the entire generate_and_score call, including
+        # generation AND the inversion inside probe_surprise. It can affect
+        # both the frames and the features read back from them. The score
+        # change therefore cannot isolate the effect on generation alone.
+        # During inversion the capture hooks are added later. They read the
+        # changed output of block b. Later blocks also receive changed inputs.
         with noise_intervention(transformer_blocks(pipeline)[b], args.alpha):
             block_surprise[str(b)] = generate_and_score(f"block_{b:02d}")
+        # Returning to the two-block example in probe_surprise, suppose the
+        # classifiers now give [3, 2] and [2, 2] after we disturb block 0.
+        # New surprise = (1 + 0) / 2 = 0.5. Delta = 0.5 - (-1.5) = +2.0.
+        # This is a shift in raw scores. It is not a probability or an accuracy.
         logger.info(f"    block {b:02d}  delta={block_surprise[str(b)] - baseline:+.4f}")
 
+    # Store raw surprise scores here. write_summary subtracts the baseline
+    # for each scene when it builds the CSV files.
     return {
         "scene": scene_dir.name,
         "model": args.model,
@@ -246,6 +344,8 @@ def write_summary(output_dir: Path, top_k: int = 8) -> None:
     rows = []
     for path in sorted(output_dir.glob("*/surprise.json")):
         result = json.loads(path.read_text())
+        # Here b names the block that received noise. Each surprise value
+        # already combines the scores from all of the probe's classifiers.
         for b, surprise in result["blocks"].items():
             rows.append({
                 "scene": result["scene"],
@@ -257,6 +357,8 @@ def write_summary(output_dir: Path, top_k: int = 8) -> None:
 
     per_scene = pd.DataFrame(rows)
     per_scene.to_csv(output_dir / "surprise_per_scene.csv", index=False)
+    # For the same block, shifts of +2 and -1 in two scenes give a mean
+    # shift of (2 - 1) / 2 = +0.5. The CSV also records spread and scene count.
     per_block = (
         per_scene.groupby("block")["delta_surprise"]
         .agg(mean_delta_surprise="mean", std_delta_surprise="std", num_scenes="count")
@@ -264,6 +366,8 @@ def write_summary(output_dir: Path, top_k: int = 8) -> None:
     )
     per_block.to_csv(output_dir / "surprise_per_block.csv", index=False)
 
+    # Rank by the largest signed mean increase. A large negative shift
+    # moves the probe toward "plausible" and ranks below a positive shift.
     top = per_block.nlargest(top_k, "mean_delta_surprise")
     logger.info(f"Wrote {output_dir / 'surprise_per_block.csv'} over {per_scene['scene'].nunique()} scene(s)")
     logger.info(f"Top {top_k} blocks: {', '.join(f'{b:02d}' for b in top['block'])}")
@@ -284,6 +388,9 @@ def parse_arguments(argv: Optional[list[str]] = None) -> argparse.Namespace:
                         help="Timestamped inversion folder written in step 2")
     parser.add_argument("--probe-ckpt", type=Path, required=True,
                         help="Probe checkpoint written by probe_pairwise.py")
+    # Example flags are --blocks 2 5 --alpha 0.5 --step 10
+    # Test blocks 2 and 5 separately and read features at inversion index 10.
+    # Choose the same step used to train the probe checkpoint.
     parser.add_argument("--step", type=int, required=True,
                         help="Inversion step the probe was trained on")
     parser.add_argument("--alpha", type=float, default=0.5,
@@ -314,6 +421,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     args = parse_arguments(argv)
     output_dir = args.output_dir or args.run_dir / f"intervention_step{args.step:04d}"
 
+    # Split the sorted list across jobs before taking the scene limit.
+    # With two shards, job 0 gets indices 0, 2, 4 and job 1 gets 1, 3, 5.
     scenes = plausible_scenes(args.run_dir)[args.shard::args.num_shards][:args.num_scenes]
     if not scenes:
         raise SystemExit(f"No plausible scenes with noise_latent.pt found in {args.run_dir}")
@@ -328,6 +437,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     pipeline.set_progress_bar_config(disable=True)
     probe = load_probe(args.probe_ckpt, pipeline._execution_device)
     num_blocks = len(transformer_blocks(pipeline))
+    # The probe needs one classifier for each block in the model.
     if probe.num_blocks != num_blocks:
         raise SystemExit(f"Probe has {probe.num_blocks} blocks but {args.model} has {num_blocks}")
     blocks = args.blocks if args.blocks else list(range(num_blocks))
@@ -337,6 +447,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     for i, scene_dir in enumerate(scenes, start=1):
         out_dir = output_dir / scene_dir.name
         done = out_dir / "surprise.json"
+        # An existing result skips the whole scene after the checks below.
+        # The checks omit the seed and block list. Use a new output directory
+        # when changing either so the earlier results are not reused.
         if done.is_file():
             previous = json.loads(done.read_text())
             if (previous["alpha"], previous["step"], previous["probe_ckpt"]) != (
