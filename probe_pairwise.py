@@ -5,6 +5,22 @@ features, with a train/validation split grouped by scenario and per-video and
 pair-wise validation accuracy.
 """
 
+# What can we learn from each Wan block?
+# Can a simple classifier tell whether a video is physically plausible (1)
+# or impossible (0) using only the features saved from that block?
+#
+# 1. Read one feature vector per block for each video. Keep all versions
+#    of the same scenario together when splitting the data.
+# 2. Train one linear classifier per block. Each one learns from individual
+#    video labels. The saved features stay fixed, so Wan does not change.
+# 3. Test each classifier on videos from held-out scenarios in two ways.
+#    Per-video accuracy asks "Did we predict the right label for this video?"
+#    Pairwise accuracy asks "Did we give the plausible video a higher score
+#    than the impossible video in the same scenario?"
+#
+# For a worked example, follow videos A, B, C and D in pairwise_accuracy
+# and validation_step. The example uses the same four videos in both places.
+#
 from __future__ import annotations
 
 import argparse
@@ -44,6 +60,8 @@ DEFAULT_WANDB_PROJECT_NAME = "videophys-probe-pairwise"
 def _scenario_from_path(scene_dir_path: str | Path, mode: str) -> str:
     """Scenario id of a scene: IntPhys ``O1_01_1`` gives ``O1_01``; InfLevel names drop the event code."""
     p = Path(scene_dir_path)
+    # A path like O1_01_2/step_0050 stores the video name one folder up.
+    # O1_01_1 and O1_01_2 are two versions of the same scenario, O1_01.
     stem = p.parent.name if p.name.startswith("step_") else p.name
     if mode == "intphys":
         parts = stem.rsplit("_", 1)
@@ -61,6 +79,7 @@ def _scenario_from_path(scene_dir_path: str | Path, mode: str) -> str:
             return "__".join(parts[:4])
         return stem
     if mode == "scene":
+        # If each name occurs once, no group has both labels, so there are no pairs.
         return stem    # each scene is its own scenario (degenerates to per-video metric)
     raise ValueError(f"Unknown scenario_mode: {mode!r}")
 
@@ -68,6 +87,9 @@ def _scenario_from_path(scene_dir_path: str | Path, mode: str) -> str:
 def pairwise_accuracy(samples: list[tuple[float, int, int]]) -> Optional[float]:
     """Share of (plausible, impossible) pairs within a scenario where the plausible video scores
     higher; ties count 0.5. Returns ``None`` if there are no pairs."""
+    # Use one block at a time. Each entry gives the video's score s, its
+    # true label l and its scenario ID sc. A higher score means more plausible.
+    # We group by sc so we never compare videos from unrelated scenarios.
     by_scenario: dict[int, list[tuple[float, int]]] = defaultdict(list)
     for s, l, sc in samples:
         by_scenario[sc].append((s, l))
@@ -75,8 +97,19 @@ def pairwise_accuracy(samples: list[tuple[float, int, int]]) -> Optional[float]:
     correct = 0.0
     total = 0
     for items in by_scenario.values():
+        # Use the true labels to choose the two groups, even if the classifier
+        # got a label wrong. A scenario with only one label adds no pairs.
         pos = [s for s, l in items if l == 1]
         neg = [s for s, l in items if l == 0]
+        # Example for one scenario with two plausible and two impossible videos.
+        # Plausible scores are A = +1 and B = -1. Impossible scores are C = -1
+        # and D = -2. Compare every plausible video with every impossible one.
+        #   A vs C    +1 > -1    earns 1 point
+        #   A vs D    +1 > -2    earns 1 point
+        #   B vs C    -1 = -1    earns 0.5 points for a tie
+        #   B vs D    -1 > -2    earns 1 point
+        # A lower score for the plausible video would earn 0 points.
+        # Pairwise accuracy = (1 + 1 + 0.5 + 1) / 4 = 0.875 = 87.5%.
         for p in pos:
             for n in neg:
                 total += 1
@@ -84,6 +117,8 @@ def pairwise_accuracy(samples: list[tuple[float, int, int]]) -> Optional[float]:
                     correct += 1.0
                 elif p == n:
                     correct += 0.5
+    # Each pair counts equally. A scenario with 2 x 2 pairs contributes
+    # four times as much as one with 1 x 1 pair. No pairs means no score.
     return correct / total if total > 0 else None
 
 
@@ -97,6 +132,8 @@ def pairwise_correctness_per_block(
         return []
 
     num_blocks = len(per_block_scores)
+    # Every block sees the videos in the same order. We can read the labels
+    # and scenario IDs once from block 0 and reuse the indices for all blocks.
     labels = [l for _, l, _ in per_block_scores[0]]
     scenarios = [sc for _, _, sc in per_block_scores[0]]
 
@@ -120,6 +157,8 @@ def pairwise_correctness_per_block(
                 if scene_dirs is not None:
                     row["plaus_scene_dir"] = scene_dirs[pi]
                     row["impos_scene_dir"] = scene_dirs[ni]
+                # Keep this exact pair fixed and check how each block ranked it.
+                # For example, the B vs C row gets 0.5 for the block that tied them.
                 for k in range(num_blocks):
                     pm = per_block_scores[k][pi][0]
                     nm = per_block_scores[k][ni][0]
@@ -164,6 +203,8 @@ class PairwiseProbeDataset(Dataset):
         assert len(base) == len(scenarios)
         self.base = base
         self.scenarios = scenarios
+        # For example, [O1_01, O1_01, O1_02] becomes [0, 0, 1].
+        # The ID links related videos. It is separate from the 0/1 physics label.
         unique = sorted(set(scenarios))
         self._scenario_to_id = {s: i for i, s in enumerate(unique)}
         self.scenario_ids = [self._scenario_to_id[s] for s in scenarios]
@@ -172,6 +213,8 @@ class PairwiseProbeDataset(Dataset):
         return len(self.base)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, int, int]:
+        # ProbeDataset averages the tokens in block_outputs.pt for each block.
+        # With 30 blocks and 1536 features per block, one video gives [30, 1536].
         feat, label = self.base[idx]
         return feat, label, self.scenario_ids[idx]
 
@@ -232,6 +275,9 @@ class PairwiseProbeDataModule(L.LightningDataModule):
         self._val: Optional[Dataset] = None
 
     def setup(self, stage: Optional[str] = None) -> None:
+        # The CSV tells ProbeDataset where to find each video's features and label.
+        # With --run-dir in the usual layout, --step selects an inversion step.
+        # Each step can contain features from many transformer blocks.
         if self.csv_path is not None:
             csv = self.csv_path
         elif self.legacy:
@@ -262,6 +308,9 @@ class PairwiseProbeDataModule(L.LightningDataModule):
         full = PairwiseProbeDataset(base, scenarios)
 
         # Group-aware split: shuffle unique scenarios, take val_split fraction.
+        # With 10 scenarios and val_split = 0.2, hold out 2 whole scenarios.
+        # This keeps a training video and its other versions out of validation.
+        # The fraction of videos may differ if scenarios have different sizes.
         unique_scenarios = sorted(set(scenarios))
         n_val_scen = max(1, int(round(len(unique_scenarios) * self.val_split)))
         gen = torch.Generator().manual_seed(self.seed)
@@ -285,6 +334,8 @@ class PairwiseProbeDataModule(L.LightningDataModule):
         vp = sum(1 for i in val_idx if labels[i] == 1)
         vn = len(val_idx) - vp
         n_val_scenarios = len({scenarios[i] for i in val_idx})
+        # If validation has 6 plausible and 4 impossible videos, always guessing
+        # "plausible" would get 6/10 = 60% per-video accuracy.
         majority = max(vp, vn) / max(1, len(val_idx))
         print(
             f"[PairwiseProbeDataModule] split=group-aware (by scenario, mode={self.scenario_mode})  "
@@ -322,6 +373,9 @@ class PairwiseProbeModule(L.LightningModule):
     def __init__(self, num_blocks: int = 30, hidden_dim: int = 1536, lr: float = 1e-3):
         super().__init__()
         self.save_hyperparameters()
+        # A probe is a small classifier that tests what we can read from a block.
+        # Each call to nn.Linear creates separate weights and biases. With the
+        # defaults we train 30 classifiers, each with 2 x 1536 weights and 2 biases.
         self.probes = nn.ModuleList([nn.Linear(hidden_dim, 2) for _ in range(num_blocks)])
         self.num_blocks = num_blocks
         self._val_correct: list[int] = []
@@ -333,23 +387,47 @@ class PairwiseProbeModule(L.LightningModule):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (B, num_blocks, D)
+        # x[:, i, :] takes block i's vector for every video in the batch.
+        # Probe i returns two raw scores (logits) in the order [impossible, plausible].
+        # Stacking keeps the blocks separate. For B = 4, the shapes are
+        # [4, 30, 1536] -> 30 outputs of shape [4, 2] -> [4, 30, 2].
         return torch.stack(
             [self.probes[i](x[:, i, :]) for i in range(self.num_blocks)],
             dim=1,
         )
 
     def training_step(self, batch, _batch_idx: int) -> torch.Tensor:
+        # All blocks use the same true labels y. A training batch can contain
+        # unrelated videos because the loss needs only one video at a time.
         x, y, _scenario_ids = batch
         logits = self(x)                                  # (B, num_blocks, 2)
+        # Small training example with one video, two blocks and true label 1.
+        # For block 0, let the features be [2, 1] and both biases be zero.
+        #   Class 0 weights [1, 0] give 1*2 + 0*1 = 2.
+        #   Class 1 weights [1, 1] give 1*2 + 1*1 = 3.
+        # Cross-entropy takes these raw logits [2, 3] directly. Internally,
+        # the probability of label 1 is exp(3) / (exp(2) + exp(3)) = 0.731
+        # after rounding. Its loss is about -ln(0.731) = 0.313.
+        # If block 1 gives [3, 2], its loss for the same label is about 1.313.
+        #
+        # Each cross_entropy call averages over the videos in this batch.
+        # The final mean averages over blocks, so our loss is (0.313 + 1.313) / 2
+        # = 0.813. Each classifier affects only its own term in this average.
         loss = torch.stack(
             [F.cross_entropy(logits[:, i, :], y) for i in range(self.num_blocks)]
         ).mean()
+        # train_acc is one summary. It averages the logits across blocks before
+        # choosing a label. Validation below reports each block separately.
         acc = (logits.mean(dim=1).argmax(dim=1) == y).float().mean()
         self.log("train_loss", loss, prog_bar=True)
         self.log("train_acc", acc, prog_bar=True)
+        # Lightning uses this loss to compute gradients. For the example above,
+        # raising block 0's score for the true class lowers its loss. Adam uses
+        # the gradients to update each classifier's weights and biases.
         return loss
 
     def on_validation_epoch_start(self) -> None:
+        # Start fresh so earlier validation runs cannot affect these counts.
         self._val_correct = [0] * self.num_blocks
         self._val_total = 0
         self._val_scores = [[] for _ in range(self.num_blocks)]
@@ -364,7 +442,17 @@ class PairwiseProbeModule(L.LightningModule):
         self.log("val_loss", loss, prog_bar=True)
 
         # Per-video accuracy
+        # Example for one block and four validation videos in the same scenario.
+        # Pick the larger logit in each row. If both are equal, argmax picks 0.
+        #   Video   True label   Logits [0, 1]   Prediction   Correct?
+        #     A         1           [2, 3]           1           yes
+        #     B         1           [2, 1]           0           no
+        #     C         0           [2, 1]           0           yes
+        #     D         0           [3, 1]           0           yes
+        # Per-video accuracy for this block = 3 correct / 4 videos = 75%.
         preds = logits.argmax(dim=2)
+        # preds has one column per block. y.unsqueeze(1) makes a single column
+        # of true labels so each block is checked against the same answers.
         correct = (preds == y.unsqueeze(1))
         correct_cpu = correct.detach().cpu().int()
         for i in range(self.num_blocks):
@@ -373,9 +461,16 @@ class PairwiseProbeModule(L.LightningModule):
         self._val_total += y.shape[0]
 
         # Per-block signed margins for pair-wise computation at epoch end
+        # Keep the size of the difference between the two scores.
+        # margin = plausible logit - impossible logit. For A, B, C and D we get
+        # 3 - 2 = +1, 1 - 2 = -1, 1 - 2 = -1 and 1 - 3 = -2.
+        # Both B and D are predicted impossible, but B ranks above D (-1 > -2).
+        # That pair earns a full point even though B's own prediction was wrong.
         margins = (logits[:, :, 1] - logits[:, :, 0]).detach().cpu()
         y_cpu = y.detach().cpu()
         sc_cpu = scenario_ids.detach().cpu()
+        # Save the scores until the end. Two videos from the same scenario
+        # may arrive in different batches and still need to be compared.
         for b in range(x.shape[0]):
             for k in range(self.num_blocks):
                 self._val_scores[k].append(
@@ -385,8 +480,12 @@ class PairwiseProbeModule(L.LightningModule):
     def on_validation_epoch_end(self) -> None:
         if self._val_total == 0:
             return
+        # Each block uses the same total number of videos as its denominator.
         for i, c in enumerate(self._val_correct):
             self.log(f"val_acc_block_{i:02d}", c / self._val_total)
+        # Now count pairs instead. The four videos above give 75% per-video
+        # accuracy and 87.5% pairwise accuracy for the same block. A video with
+        # no opposite-label partner counts only toward per-video accuracy.
         for k, samples in enumerate(self._val_scores):
             pa = pairwise_accuracy(samples)
             if pa is not None:
@@ -434,11 +533,13 @@ if __name__ == "__main__":
         description="Pair-wise linear probe (group-aware split, pair-wise val accuracy)."
     )
 
+    # Choose either a folder to scan or an existing CSV of video paths and labels.
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--run-dir", type=Path, metavar="DIR")
     src.add_argument("--csv", type=Path, metavar="CSV")
 
     # Model
+    # Match these two sizes to the saved features after token averaging.
     parser.add_argument("--num-blocks", type=int, default=30)
     parser.add_argument("--hidden-dim", type=int, default=1536)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -490,6 +591,8 @@ if __name__ == "__main__":
     results_dir_root = args.run_dir if args.run_dir else args.csv.parent
     results_dir = results_dir_root
 
+    # Each run starts with new classifiers for one seed and an optional
+    # scenario prefix such as O1. Both physics labels can occur within O1.
     def run_probe(prefix: Optional[str] = None) -> None:
         suffix = f"_{prefix}" if prefix else ""
         run_name_local = generate_run_name(args) + suffix
@@ -530,6 +633,8 @@ if __name__ == "__main__":
             log_every_n_steps=1,
             callbacks=[checkpoint_cb],
         )
+        # fit trains the probes. The final validate call below fills the counters
+        # and score lists used in the results files with the trained probes.
         trainer.fit(model, datamodule=dm)
 
         _log.info(f"Running final validation (prefix={prefix!r})...")
@@ -561,6 +666,8 @@ if __name__ == "__main__":
             f.write(f"{'-' * 36}\n")
             per_video_accs, pair_accs = [], []
             for i in range(args.num_blocks):
+                # A missing pairwise metric appears as NaN here. This can happen when
+                # no validation scenario has both a plausible and an impossible video.
                 pv = metrics.get(f"val_acc_block_{i:02d}", float("nan"))
                 pa = metrics.get(f"val_pair_acc_block_{i:02d}", float("nan"))
                 per_video_accs.append(pv)
@@ -568,6 +675,8 @@ if __name__ == "__main__":
                 f.write(f"block_{i:02d}   {pv:>12.4f} {pa:>12.4f}\n")
 
             f.write(f"\n{'=' * 50}\n")
+            # The best block can differ between the two metrics. In the means below,
+            # a missing value adds zero to the sum but still counts as one block.
             if per_video_accs:
                 mean_pv = sum(0 if a != a else a for a in per_video_accs) / len(per_video_accs)
                 best_pv_i = max(range(len(per_video_accs)),
@@ -598,6 +707,8 @@ if __name__ == "__main__":
         #   pred_block_NN     — argmax class (1 = plausible, 0 = impossible)
         # The score is what the probe actually produced before thresholding,
         # so you can recompute correctness, ROC, calibration, etc. from it.
+        # For video B above, if we used block 0, block_00 is 0 (wrong),
+        # score_block_00 is -1 and pred_block_00 is 0 (impossible).
         per_video_rows = []
         for vi, scene_dir in enumerate(dm.val_scene_dirs):
             row = {
@@ -621,6 +732,8 @@ if __name__ == "__main__":
 
         # Per-pair CSV: one row per (plausible, impossible) pair within a
         # scenario, one column per block. Cell value = 1.0 / 0.5 / 0.0.
+        # Averaging one block's column over all pair rows gives that block's
+        # pairwise accuracy. The four example rows give 3.5 / 4 = 0.875.
         per_pair_rows = pairwise_correctness_per_block(
             model._val_scores,
             scene_dirs=dm.val_scene_dirs,
